@@ -7,21 +7,30 @@
 #include <Adafruit_SSD1306.h>
 #include "AudioTools.h"
 #include "AudioTools/AudioCodecs/CodecMP3Helix.h"
+#include "BluetoothA2DPSink.h"
 
 constexpr int I2S_BCK = 26, I2S_LRCK = 25, I2S_DATA = 27;
 constexpr int SD_CLK = 18, SD_MISO = 19, SD_MOSI = 23, SD_CS = 13;
 constexpr int OLED_SDA = 21, OLED_SCL = 22;
 constexpr int ENC_CLK = 32, ENC_DT = 33, ENC_SW = 14;
+constexpr int BATTERY_ADC_PIN = 34;
 
 constexpr int MAX_TRACKS = 100;
 constexpr uint32_t IDLE_REDRAW_MS = 250;
-constexpr uint32_t UI_FRAME_MS = 100;
+constexpr uint32_t UI_FRAME_MS = 40;
 constexpr int ENC_DIRECTION = 1;
 constexpr int ENC_TRANSITIONS = 4;
 constexpr uint32_t HOLD_MS = 650;
 constexpr uint32_t SKIP_GAP_MS = 250;
 constexpr uint32_t VOLUME_BAR_MS = 1000;
+constexpr float BATTERY_DIVIDER_RATIO = 2.0f;
+constexpr float BATTERY_CALIBRATION = 1.0f;
+constexpr uint32_t BATTERY_SAMPLE_MS = 100;
+constexpr uint8_t BATTERY_SAMPLES = 8;
+constexpr char BT_NAME[] = "ESP32_Music_Player";
 
+enum PlayerMode : uint8_t { MODE_SD = 0, MODE_BT = 1 };
+PlayerMode mode = MODE_SD;
 enum Screen : uint8_t { PLAYER, MENU, TRACK_LIST };
 Screen screen = PLAYER;
 Preferences settings;
@@ -29,9 +38,11 @@ bool settingsOK = false;
 
 Adafruit_SSD1306 oled(128, 64, &Wire, -1, 400000UL, 400000UL);
 bool oledOK = false, sdOK = false, audioOK = false;
+uint8_t oledAddress = 0;
 
 I2SStream audioOutput;
 VolumeStream sdVolume(audioOutput);
+BluetoothA2DPSink bluetooth(audioOutput);
 audio_tools::MP3DecoderHelix *mp3 = nullptr;
 EncodedAudioStream *decoded = nullptr;
 StreamCopy copier(128);
@@ -60,6 +71,21 @@ volatile uint8_t encoderPrevious = 0;
 DRAM_ATTR const int8_t encoderTable[16] = {
   0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0
 };
+
+int btRaw = 0;
+uint32_t btLocalChangeAt = 0;
+String btTitle, btArtist;
+portMUX_TYPE metadataMux = portMUX_INITIALIZER_UNLOCKED;
+char pendingTitle[160] = {}, pendingArtist[128] = {};
+bool metadataChanged = false;
+
+String marqueeText[2];
+uint32_t marqueeStarted[2] = {};
+bool titleScrolling = false;
+
+int batteryPercent = -1;
+uint32_t batteryAdcMv = 0, batteryMv = 0;
+float filteredBatteryMv = 0;
 
 void showNotice(const String &text) {
   notice = text;
@@ -184,12 +210,101 @@ void drawIcon(int kind, int x, int y) {
   }
 }
 
-enum MenuAction : uint8_t { M_BROWSE, M_PREV, M_NEXT, M_BACK };
+void marquee(const String &text, int x, int y, int width, uint8_t size, int slot) {
+  if (marqueeText[slot] != text) {
+    marqueeText[slot] = text;
+    marqueeStarted[slot] = millis();
+  }
+  const int glyph = 6 * size;
+  const int overflow = int(text.length()) * glyph - width;
+  int offset = 0;
+  if (overflow > 0) {
+    titleScrolling = true;
+    const uint32_t leg = 2000 + uint32_t(overflow) * 30;
+    const uint32_t phase = (millis() - marqueeStarted[slot]) % (leg * 2);
+    const uint32_t travel = phase <= leg ? phase : leg * 2 - phase;
+    offset = travel <= 1000 ? 0 : min(overflow, int((travel - 1000) / 30));
+  }
+  oled.setTextSize(size);
+  oled.setTextColor(SSD1306_WHITE);
+  for (size_t i = 0; i < text.length(); ++i) {
+    const int px = x + int(i) * glyph - offset;
+    if (px >= x + width) break;
+    if (px + glyph <= x) continue;
+    oled.setCursor(px, y);
+    oled.write(text[i]);
+  }
+  if (x > 0) oled.fillRect(0, y, x, size * 8, SSD1306_BLACK);
+  if (x + width < 128) oled.fillRect(x + width, y, 128 - x - width, size * 8, SSD1306_BLACK);
+}
 
-int menuCount() { return 4; }
+int estimateBatteryPercent(float millivolts) {
+  const uint16_t voltage[] = {3300, 3500, 3600, 3700, 3750, 3800,
+                              3850, 3900, 4000, 4100, 4200};
+  const uint8_t percent[] = {0, 5, 10, 20, 35, 50, 60, 70, 85, 95, 100};
+  if (millivolts <= voltage[0]) return 0;
+  for (size_t i = 1; i < sizeof(voltage) / sizeof(voltage[0]); ++i) {
+    if (millivolts <= voltage[i]) {
+      const float fraction = (millivolts - voltage[i - 1]) /
+                             float(voltage[i] - voltage[i - 1]);
+      return int(percent[i - 1] + fraction * (percent[i] - percent[i - 1]) + 0.5f);
+    }
+  }
+  return 100;
+}
+
+void updateBattery(bool immediate = false) {
+  static uint32_t lastSample = 0, totalMv = 0;
+  static uint8_t sampleCount = 0;
+  const uint32_t now = millis();
+  if (!immediate && now - lastSample < BATTERY_SAMPLE_MS) return;
+  lastSample = now;
+  totalMv += analogReadMilliVolts(BATTERY_ADC_PIN);
+  ++sampleCount;
+  if (!immediate && sampleCount < BATTERY_SAMPLES) return;
+  batteryAdcMv = (totalMv + sampleCount / 2) / sampleCount;
+  totalMv = 0;
+  sampleCount = 0;
+
+  const float measured = batteryAdcMv * BATTERY_DIVIDER_RATIO * BATTERY_CALIBRATION;
+  const int previous = batteryPercent;
+  if (measured < 2500 || measured > 4350) {
+    filteredBatteryMv = 0;
+    batteryMv = 0;
+    batteryPercent = -1;
+  } else {
+    filteredBatteryMv = filteredBatteryMv == 0 ? measured :
+                        filteredBatteryMv + 0.15f * (measured - filteredBatteryMv);
+    batteryMv = uint32_t(filteredBatteryMv + 0.5f);
+    const int estimate = estimateBatteryPercent(filteredBatteryMv);
+    if (batteryPercent < 0 || abs(estimate - batteryPercent) >= 2 ||
+        estimate == 0 || estimate == 100) batteryPercent = estimate;
+  }
+  if (previous != batteryPercent) displayDirty = true;
+}
+
+void printBatteryStatus() {
+  Serial.printf("Battery ADC: %lu mV | filtered battery: %lu mV | estimate: ",
+                (unsigned long)batteryAdcMv, (unsigned long)batteryMv);
+  if (batteryPercent < 0) Serial.println("unknown; check divider and sense supply");
+  else Serial.printf("%d%% (voltage estimate)\n", batteryPercent);
+}
+
+void drawBattery() {
+  oled.drawRoundRect(108, 1, 18, 9, 1, SSD1306_WHITE);
+  oled.fillRect(126, 3, 2, 5, SSD1306_WHITE);
+  if (batteryPercent < 0) { textAt(114, 2, "?"); return; }
+  const int bars = constrain((batteryPercent + 24) / 25, 0, 4);
+  for (int i = 0; i < bars; ++i) oled.fillRect(110 + i * 4, 3, 2, 5, SSD1306_WHITE);
+}
+
+enum MenuAction : uint8_t { M_BROWSE, M_PREV, M_NEXT, M_SWITCH, M_BACK };
+
+int menuCount() { return mode == MODE_SD ? 5 : 4; }
 MenuAction menuAction(int i) {
-  static const MenuAction items[] = {M_BROWSE, M_PREV, M_NEXT, M_BACK};
-  return items[i];
+  static const MenuAction sd[] = {M_BROWSE, M_PREV, M_NEXT, M_SWITCH, M_BACK};
+  static const MenuAction bt[] = {M_PREV, M_NEXT, M_SWITCH, M_BACK};
+  return mode == MODE_SD ? sd[i] : bt[i];
 }
 
 const char *menuLabel(MenuAction a) {
@@ -197,6 +312,7 @@ const char *menuLabel(MenuAction a) {
     case M_BROWSE: return "Browse songs";
     case M_PREV: return "Previous track";
     case M_NEXT: return "Next track";
+    case M_SWITCH: return mode == MODE_SD ? "Use Bluetooth" : "Use SD card";
     default: return "Back";
   }
 }
@@ -206,21 +322,34 @@ int menuIcon(MenuAction a) {
     case M_BROWSE: return 5;
     case M_PREV: return 3;
     case M_NEXT: return 4;
+    case M_SWITCH: return mode == MODE_SD ? 1 : 0;
     default: return 6;
   }
 }
 
 void drawPlayer() {
-  const bool playing = audioOK && songFile && !paused;
-  drawIcon(0, 1, 0);
-  textAt(14, 2, "SD");
+  const bool connected = mode == MODE_BT && bluetooth.is_connected();
+  const bool playing = audioOK && (mode == MODE_SD ? (songFile && !paused) :
+                       (connected && bluetooth.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED));
+  drawIcon(mode == MODE_SD ? 0 : 1, 1, 0);
+  textAt(14, 2, mode == MODE_SD ? "SD" : "BT");
+  if (mode == MODE_BT) {
+    if (connected) oled.fillCircle(32, 5, 2, SSD1306_WHITE);
+    else oled.drawCircle(32, 5, 2, SSD1306_WHITE);
+  }
   drawIcon(2, 57, 0);
   rightText(99, 2, String(volumePercent));
   if (!volumePercent) oled.drawLine(57, 0, 66, 9, SSD1306_WHITE);
+  drawBattery();
   oled.drawFastHLine(0, 12, 128, SSD1306_WHITE);
 
   String title, detail;
   if (!audioOK) { title = "Audio error"; detail = "Check Serial Monitor"; }
+  else if (mode == MODE_BT) {
+    title = connected ? (btTitle.length() ? btTitle : "Phone audio") : "Pair phone";
+    detail = connected ? (btArtist.length() ? btArtist : playing ? "Bluetooth streaming" : "Paused / ready")
+                       : BT_NAME;
+  }
   else if (!sdOK || !trackCount) {
     title = sdOK ? "No songs" : "No SD card";
     detail = "FAT32 / MP3 in root";
@@ -229,7 +358,7 @@ void drawPlayer() {
     detail = String(paused ? "PAUSED  " : "TRACK   ") + (currentTrack + 1) + " / " + trackCount;
   }
 
-  textAt(2, 19, title.substring(0, 10), 2);
+  marquee(title, 2, 19, 124, 2, 0);
   if (activeUntil(volumeBarUntil)) {
     oled.drawRoundRect(2, 37, 100, 9, 2, SSD1306_WHITE);
     oled.fillRect(4, 39, volumePercent * 96 / 100, 5, SSD1306_WHITE);
@@ -265,7 +394,8 @@ void drawList(bool songs) {
     for (int row = 0; row < 3 && first + row < count; ++row) {
       const int index = first + row, y = 14 + row * 14;
       const String label = songs ? songTitle(index) : String(menuLabel(menuAction(index)));
-      textAt(17, y + 3, label.substring(0, 15));
+      if (index == selected) marquee(label, 17, y + 3, 94, 1, 1);
+      else textAt(17, y + 3, label.substring(0, 15));
       drawIcon(songs ? 5 : menuIcon(menuAction(index)), 3, y + 2);
       if (songs && index == currentTrack) oled.fillCircle(115, y + 6, 1, SSD1306_WHITE);
     }
@@ -284,8 +414,37 @@ void setScreen(Screen target) {
   displayDirty = true;
 }
 
+void flushOLED() {
+  static uint8_t sent[1024];
+  static bool sentOnce = false;
+  uint8_t *buffer = oled.getBuffer();
+  for (int page = 0; page < 8; ++page) {
+    int first = 0, last = 127;
+    if (sentOnce) {
+      while (first < 128 && sent[page * 128 + first] == buffer[page * 128 + first]) ++first;
+      if (first == 128) continue;
+      while (last > first && sent[page * 128 + last] == buffer[page * 128 + last]) --last;
+    }
+    Wire.beginTransmission(oledAddress);
+    const uint8_t commands[] = {0x00, SSD1306_COLUMNADDR, uint8_t(first), uint8_t(last),
+                                SSD1306_PAGEADDR, uint8_t(page), uint8_t(page)};
+    Wire.write(commands, sizeof(commands));
+    if (Wire.endTransmission() != 0) { sentOnce = false; return; }
+    for (int column = first; column <= last; column += 31) {
+      const int bytes = min(31, last - column + 1);
+      Wire.beginTransmission(oledAddress);
+      Wire.write(uint8_t(0x40));
+      Wire.write(buffer + page * 128 + column, bytes);
+      if (Wire.endTransmission() != 0) { sentOnce = false; return; }
+    }
+    memcpy(sent + page * 128 + first, buffer + page * 128 + first, last - first + 1);
+  }
+  sentOnce = true;
+}
+
 void drawScreen() {
   if (!oledOK) return;
+  titleScrolling = false;
   oled.clearDisplay();
   if (screen == PLAYER) drawPlayer();
   else drawList(screen == TRACK_LIST);
@@ -293,7 +452,7 @@ void drawScreen() {
     oled.fillRoundRect(1, 46, 126, 17, 4, SSD1306_WHITE);
     textAt(4, 51, notice.substring(0, 20), 1, SSD1306_BLACK);
   }
-  oled.display();
+  flushOLED();
   displayDirty = false;
 }
 
@@ -308,6 +467,7 @@ void setupOLED() {
     Serial.println("OLED not found at 0x3C/0x3D; continuing without display.");
     return;
   }
+  oledAddress = address;
   oledOK = oled.begin(SSD1306_SWITCHCAPVCC, address, true, false);
   oled.setTextWrap(false);
   Wire.setClock(400000);
@@ -404,6 +564,14 @@ bool stepTrack(int step) {
 }
 
 void togglePlayback() {
+  if (mode == MODE_BT) {
+    if (!audioOK) return;
+    if (!bluetooth.is_connected()) showNotice("Connect phone first");
+    else if (bluetooth.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED) bluetooth.pause();
+    else bluetooth.play();
+    displayDirty = true;
+    return;
+  }
   if (songFile && currentTrack >= 0) paused = !paused;
   else if (trackCount) startTrack(selectedTrack);
   displayDirty = true;
@@ -411,15 +579,86 @@ void togglePlayback() {
 
 void changeTrack(int movement) {
   if (!movement || !audioOK) return;
+  if (mode == MODE_BT) {
+    if (!bluetooth.is_connected()) showNotice("Connect phone first");
+    else if (movement > 0) bluetooth.next();
+    else bluetooth.previous();
+    displayDirty = true;
+    return;
+  }
   stepTrack(movement > 0 ? 1 : -1);
   displayDirty = true;
 }
 
 void applyVolume() {
-  sdVolume.setVolume(volumeGain());
+  if (mode == MODE_BT) {
+    btRaw = (volumePercent * 127 + 50) / 100;
+    bluetooth.set_volume(btRaw);
+    btLocalChangeAt = millis();
+  } else {
+    sdVolume.setVolume(volumeGain());
+  }
   volumeDirty = true;
   lastVolumeChange = millis();
   displayDirty = true;
+}
+
+void onMetadata(uint8_t attribute, const uint8_t *value) {
+  if (!value) return;
+  portENTER_CRITICAL(&metadataMux);
+  if (attribute == ESP_AVRC_MD_ATTR_TITLE) strlcpy(pendingTitle, (const char *)value, sizeof(pendingTitle));
+  else if (attribute == ESP_AVRC_MD_ATTR_ARTIST) strlcpy(pendingArtist, (const char *)value, sizeof(pendingArtist));
+  metadataChanged = true;
+  portEXIT_CRITICAL(&metadataMux);
+}
+
+void onBTConnection(esp_a2d_connection_state_t state, void *context) {
+  if (state != ESP_A2D_CONNECTION_STATE_DISCONNECTED) return;
+  portENTER_CRITICAL(&metadataMux);
+  pendingTitle[0] = pendingArtist[0] = 0;
+  metadataChanged = true;
+  portEXIT_CRITICAL(&metadataMux);
+}
+
+void updateMetadata() {
+  char title[sizeof(pendingTitle)], artist[sizeof(pendingArtist)];
+  portENTER_CRITICAL(&metadataMux);
+  const bool changed = metadataChanged;
+  if (changed) {
+    memcpy(title, pendingTitle, sizeof(title));
+    memcpy(artist, pendingArtist, sizeof(artist));
+    metadataChanged = false;
+  }
+  portEXIT_CRITICAL(&metadataMux);
+  if (changed) {
+    btTitle = displayText(String(title));
+    btArtist = displayText(String(artist));
+    displayDirty = true;
+  }
+}
+
+void startBluetooth() {
+  bluetooth.set_auto_reconnect(false);
+  bluetooth.set_avrc_metadata_attribute_mask(ESP_AVRC_MD_ATTR_TITLE | ESP_AVRC_MD_ATTR_ARTIST);
+  bluetooth.set_avrc_metadata_callback(onMetadata);
+  bluetooth.set_on_connection_state_changed(onBTConnection);
+  bluetooth.start(BT_NAME);
+  btRaw = (volumePercent * 127 + 50) / 100;
+  bluetooth.set_volume(btRaw);
+  Serial.print("Bluetooth name: ");
+  Serial.println(BT_NAME);
+}
+
+void switchMode(PlayerMode target) {
+  if (target == mode) { setScreen(PLAYER); return; }
+  if (!settingsOK) { showNotice("Settings unavailable"); return; }
+  settings.putUChar("mode", target);
+  settings.putUChar("volume", volumePercent);
+  if (mode == MODE_SD && currentTrack >= 0) settings.putString("song", tracks[currentTrack]);
+  showNotice(target == MODE_SD ? "Restart -> SD" : "Restart -> Bluetooth");
+  drawScreen();
+  delay(250);
+  ESP.restart();
 }
 
 void startSdPlayer() {
@@ -431,7 +670,10 @@ void startSdPlayer() {
   decoded = new EncodedAudioStream(&sdVolume, mp3);
   scanSD();
   if (!trackCount) return;
-  startTrack(0);
+  int resume = 0;
+  const String saved = settingsOK ? settings.getString("song", "") : "";
+  for (int i = 0; i < trackCount; ++i) if (tracks[i] == saved) { resume = i; break; }
+  startTrack(resume);
 }
 
 void ARDUINO_ISR_ATTR encoderISR() {
@@ -450,6 +692,7 @@ void runMenuAction(MenuAction action) {
       break;
     case M_PREV: changeTrack(-1); setScreen(PLAYER); break;
     case M_NEXT: changeTrack(1); setScreen(PLAYER); break;
+    case M_SWITCH: switchMode(mode == MODE_SD ? MODE_BT : MODE_SD); break;
     default: setScreen(PLAYER); break;
   }
 }
@@ -528,6 +771,10 @@ void handleEncoder() {
 void handleSerial() {
   while (Serial.available()) {
     const char key = Serial.read();
+    if (key == 'b') switchMode(MODE_BT);
+    else if (key == 's') switchMode(MODE_SD);
+    else if (key == 't') printBatteryStatus();
+    else
     if (key == 'p') togglePlayback();
     else if (key == 'n') changeTrack(1);
     else if (key == 'v') changeTrack(-1);
@@ -541,12 +788,13 @@ void handleSerial() {
 void setup() {
   Serial.begin(115200);
   delay(400);
-  Serial.println("\nESP32 SD music player");
-  Serial.println("Serial: p=play/pause, n=next, v=previous, l=list");
+  Serial.println("\nESP32 SD / Bluetooth player");
+  Serial.println("Serial: s=SD, b=Bluetooth, p=play/pause, n=next, v=previous, l=list, t=battery");
   Serial.println("Encoder: turn=volume, click=play/pause, hold=menu, press+turn=skip");
 
   settingsOK = settings.begin("music-player", false);
   if (settingsOK) {
+    mode = settings.getUChar("mode", MODE_SD) == MODE_BT ? MODE_BT : MODE_SD;
     volumePercent = constrain(int(settings.getUChar("volume", 50)), 0, 100);
   }
   pinMode(ENC_CLK, INPUT_PULLUP);
@@ -555,6 +803,10 @@ void setup() {
   encoderPrevious = (digitalRead(ENC_CLK) << 1) | digitalRead(ENC_DT);
   attachInterrupt(digitalPinToInterrupt(ENC_CLK), encoderISR, CHANGE);
   attachInterrupt(digitalPinToInterrupt(ENC_DT), encoderISR, CHANGE);
+  pinMode(BATTERY_ADC_PIN, INPUT);
+  analogReadResolution(12);
+  analogSetPinAttenuation(BATTERY_ADC_PIN, ADC_11db);
+  updateBattery(true);
   setupOLED();
 
   auto config = audioOutput.defaultConfig(TX_MODE);
@@ -569,7 +821,8 @@ void setup() {
   audioOK = audioOutput.begin(config);
   if (!audioOK) { showNotice("I2S init failed"); drawScreen(); return; }
 
-  startSdPlayer();
+  if (mode == MODE_BT) startBluetooth();
+  else startSdPlayer();
   drawScreen();
 }
 
@@ -577,6 +830,8 @@ void loop() {
   handleButton();
   handleEncoder();
   handleSerial();
+  updateMetadata();
+  updateBattery();
 
   if (audioOK && songFile && !paused) {
     copier.copy();
@@ -586,6 +841,20 @@ void loop() {
   }
   const uint32_t now = millis();
 
+  static uint32_t lastBluetoothPoll = 0;
+  if (mode == MODE_BT && audioOK && now - lastBluetoothPoll >= 250 &&
+      now - btLocalChangeAt >= 500) {
+    lastBluetoothPoll = now;
+    const int raw = bluetooth.get_volume();
+    if (raw != btRaw) {
+      btRaw = raw;
+      volumePercent = (raw * 100 + 63) / 127;
+      volumeDirty = true;
+      lastVolumeChange = now;
+      volumeBarUntil = now + VOLUME_BAR_MS;
+      displayDirty = true;
+    }
+  }
   if (volumeDirty && now - lastVolumeChange >= 2000) {
     if (settingsOK) settings.putUChar("volume", volumePercent);
     volumeDirty = false;
@@ -593,7 +862,7 @@ void loop() {
   if (screen == MENU && !button.down && now - lastInteraction >= 20000) setScreen(PLAYER);
 
   static uint32_t lastDraw = 0;
-  const uint32_t gap = displayDirty ? UI_FRAME_MS : IDLE_REDRAW_MS;
+  const uint32_t gap = (displayDirty || titleScrolling) ? UI_FRAME_MS : IDLE_REDRAW_MS;
   if (now - lastDraw >= gap) {
     drawScreen();
     lastDraw = now;
